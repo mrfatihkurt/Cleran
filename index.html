@@ -63,9 +63,11 @@ footer{color:#7f93b0;font-size:12px;text-align:center;margin-top:24px;line-heigh
 const KEY='cleranMobileBlob',TRIES='cleranMobileTries',$=s=>document.querySelector(s),app=$('#app');
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const LS={get:k=>{try{return localStorage.getItem(k)}catch{return null}},set:(k,v)=>{try{localStorage.setItem(k,v);return true}catch{return false}},del:k=>{try{localStorage.removeItem(k)}catch{}}};
-let data=null,view='panel',pending=null,hiddenAt=0,q='',declFilter='late';
+let data=null,view='panel',pending=null,hiddenAt=0,q='',declFilter='late',lockEpoch=0,storageWarning='';
 const trDate=d=>{const m=String(d||'').match(/^(\d{4})-(\d{2})-(\d{2})/);return m?`${m[3]}.${m[2]}.${m[1]}`:String(d||'')};
-const today=()=>new Date().toISOString().slice(0,10);
+const localDate=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+const today=()=>localDate(new Date());
+const nextWeek=()=>{const d=new Date();d.setDate(d.getDate()+7);return localDate(d)};
 const ago=iso=>{const h=(Date.now()-Date.parse(iso))/36e5;if(!isFinite(h))return'';if(h<1)return'az önce';if(h<24)return Math.round(h)+' saat önce';return Math.round(h/24)+' gün önce'};
 const b64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
 async function decrypt(blob,pin){const o=JSON.parse(blob);if(o.format!=='cleran-mobile')throw Error('Bu bir Cleran mobil özet dosyası değil.');
@@ -73,40 +75,46 @@ async function decrypt(blob,pin){const o=JSON.parse(blob);if(o.format!=='cleran-
   const key=await crypto.subtle.deriveKey({name:'PBKDF2',salt:b64(o.salt),iterations:o.iter||250000,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['decrypt']);
   let plain;try{plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:b64(o.iv)},key,b64(o.data))}catch{throw Error('PIN yanlış ya da dosya bozuk.')}
   return JSON.parse(new TextDecoder().decode(plain))}
-function lockScreen(msg){data=null;$('#nav').hidden=true;$('#lockBtn').hidden=true;$('#sub').textContent='Mobil özet · iPhone ve iPad';
-  const stored=LS.get(KEY)||pending;
+function lockScreen(msg){lockEpoch++;data=null;storageWarning='';$('#nav').hidden=true;$('#lockBtn').hidden=true;$('#sub').textContent='Mobil özet · iPhone ve iPad';
+  const stored=pending||LS.get(KEY);
   if(!stored){app.innerHTML=`<div class="center"><h2>Başlarken</h2><p class="note">1. Bilgisayardaki Cleran'da üstteki <b>📱 Mobil</b> düğmesiyle PIN belirleyip özet dosyasını oluşturun. Dosya OneDrive'daki Cleran klasörüne <b>Cleran-Mobil.cleran</b> adıyla kaydedilir.</p><p class="note">2. Bu ekranda <b>Özet dosyasını aç</b> → Dosyalar › OneDrive › Cleran-Mobil.cleran.</p><p class="note">3. PIN'inizi girin. Veriler yalnız bu cihazda, şifreli tutulur.</p><button class="btn" id="pick">Özet dosyasını aç</button><p class="err" id="err">${esc(msg||'')}</p><footer>Cleran Mobile · veri sunucuya gönderilmez</footer></div>`;
     $('#pick').onclick=()=>$('#file').click();return}
   let meta={};try{meta=JSON.parse(stored)}catch{}
   app.innerHTML=`<div class="center"><h2>🔒 PIN ile açın</h2><p class="note">${pending?'Yeni özet dosyası':'Kayıtlı özet'}${meta.generated_at?' · '+esc(ago(meta.generated_at))+' oluşturuldu':''}</p><input type="password" id="pin" inputmode="text" autocomplete="current-password" placeholder="PIN"><p class="err" id="err">${esc(msg||'')}</p><button class="btn" id="go">Aç</button><p></p><button class="btn sec" id="pick">Başka özet dosyası aç</button></div>`;
-  const go=async()=>{const pin=$('#pin').value;if(!pin)return;$('#err').textContent='Açılıyor…';try{data=await decrypt(stored,pin);if(pending){if(!LS.set(KEY,pending))$('#err').textContent='Cihaz depolaması kullanılamadı; özet yalnız bu oturumda açık.';pending=null}LS.del(TRIES);show()}catch(e){const n=Number(LS.get(TRIES)||0)+1;LS.set(TRIES,String(n));if(n>=8&&!pending){LS.del(KEY);LS.del(TRIES);return lockScreen('8 hatalı deneme: kayıtlı özet bu cihazdan silindi. Dosyayı yeniden açın.')}$('#err').textContent=e.message+(n>=5&&!pending?` (${8-n} deneme kaldı)`:'')}};
+  const epoch=lockEpoch;let busy=false;
+  const go=async()=>{if(busy)return;const input=$('#pin'),pin=input.value;if(!pin)return;busy=true;$('#go').disabled=true;input.disabled=true;$('#err').textContent='Açılıyor…';
+    try{const decoded=await decrypt(stored,pin);if(epoch!==lockEpoch)return;if(!decoded||typeof decoded!=='object'||Array.isArray(decoded))throw Error('Özet içeriği geçersiz.');
+      data=decoded;if(pending){if(!LS.set(KEY,pending))storageWarning='Cihaz depolaması kullanılamadı. Yeni özet yalnız bu oturumda açık; önceki kayıt değiştirilmedi.';pending=null}
+      LS.del(TRIES);show()
+    }catch(e){if(epoch!==lockEpoch)return;let n=Number(LS.get(TRIES)||0)+1;LS.set(TRIES,String(n));if(n>=8&&!pending){LS.del(KEY);LS.del(TRIES);return lockScreen('8 hatalı deneme: kayıtlı özet bu cihazdan silindi. Dosyayı yeniden açın.')}$('#err').textContent=e.message+(n>=5&&!pending?` (${8-n} deneme kaldı)`:'');input.disabled=false;$('#go').disabled=false;input.focus()}finally{busy=false}
+  };
   $('#go').onclick=go;$('#pin').onkeydown=e=>{if(e.key==='Enter')go()};$('#pick').onclick=()=>$('#file').click();setTimeout(()=>$('#pin').focus(),50)}
-$('#file').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;const t=await f.text();try{const o=JSON.parse(t);if(o.format!=='cleran-mobile')throw 0}catch{return lockScreen('Seçilen dosya Cleran mobil özeti değil.')}pending=t;lockScreen()};
+$('#file').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;let t;try{t=await f.text();const o=JSON.parse(t);if(o.format!=='cleran-mobile')throw 0}catch{return lockScreen('Seçilen dosya Cleran mobil özeti değil.')}pending=t;lockScreen()};
 function show(){$('#nav').hidden=false;$('#lockBtn').hidden=false;$('#sub').textContent=`${data.user||''} · ${ago(data.generated_at)}`;render()}
-const declState=d=>{const t=today();if(d.due&&d.due<t)return['bad','Gecikti'];const w=new Date(Date.now()+7*864e5).toISOString().slice(0,10);if(d.due&&d.due<=w)return['warn','7 gün içinde'];return['','Açık']};
+const declState=d=>{const t=today();if(d.due&&d.due<t)return['bad','Gecikti'];const w=nextWeek();if(d.due&&d.due<=w)return['warn','7 gün içinde'];return['','Açık']};
 const declItem=d=>{const[c,l]=declState(d);return`<div class="item"><div class="r"><b>${esc(d.company)}</b><span class="pill ${c}">${l}</span></div><small>${esc(d.type)} · ${esc(d.period)} · son gün ${esc(trDate(d.due))}${d.who?' · '+esc(d.who):''}</small>${d.note?`<small>${esc(d.note)}</small>`:''}</div>`};
 const taskItem=t=>`<div class="item"><div class="r"><b>${esc(t.title)}</b><span class="pill ${t.priority==='Yüksek'||t.priority==='High'?'warn':''}">${esc(t.status)}</span></div><small>${esc(t.company||'')}${t.who?' · '+esc(t.who):''}${t.at?' · '+esc(trDate(t.at)):''}</small></div>`;
 const match=(o,keys)=>!q||keys.some(k=>String(o[k]||'').toLocaleLowerCase('tr-TR').includes(q.toLocaleLowerCase('tr-TR')));
 const search=ph=>`<input type="search" id="q" placeholder="${ph}" value="${esc(q)}" style="margin-bottom:10px">`;
 function render(){if(!data)return;const K=data.kpi||{},t=today();let h='';
-  const old=(Date.now()-Date.parse(data.generated_at))/36e5>24?`<div class="stale">Özet ${esc(ago(data.generated_at))} oluşturuldu. Güncel bilgi için bilgisayarda 📱 Mobil ile yenileyip dosyayı tekrar açın.</div>`:'';
+  const old=(storageWarning?`<div class="stale">${esc(storageWarning)}</div>`:'')+((Date.now()-Date.parse(data.generated_at))/36e5>24?`<div class="stale">Özet ${esc(ago(data.generated_at))} oluşturuldu. Güncel bilgi için bilgisayarda 📱 Mobil ile yenileyip dosyayı tekrar açın.</div>`:'');
   if(view==='panel'){const late=(data.declarations||[]).filter(d=>d.due&&d.due<t),soon=(data.declarations||[]).filter(d=>declState(d)[0]==='warn');
-    h=`${old}<div class="grid"><div class="card"><small>Firma</small><b>${K.companies??'—'}</b></div><div class="card bad"><small>Geciken beyanname</small><b>${K.late??0}</b></div><div class="card warn"><small>7 gün içinde</small><b>${K.due7??0}</b></div><div class="card"><small>Açık beyanname</small><b>${K.open_decl??0}</b></div><div class="card ok"><small>Bu ay onaylanan</small><b>${K.done_month??0}</b></div><div class="card"><small>Açık iş</small><b>${K.open_tasks??0}</b></div></div>
+    h=`${old}<div class="grid"><div class="card"><small>Firma</small><b>${esc(K.companies??'—')}</b></div><div class="card bad"><small>Geciken beyanname</small><b>${esc(K.late??0)}</b></div><div class="card warn"><small>7 gün içinde</small><b>${esc(K.due7??0)}</b></div><div class="card"><small>Açık beyanname</small><b>${esc(K.open_decl??0)}</b></div><div class="card ok"><small>Bu ay onaylanan</small><b>${esc(K.done_month??0)}</b></div><div class="card"><small>Açık iş</small><b>${esc(K.open_tasks??0)}</b></div></div>
     <div class="two"><div><h2>Gecikenler</h2><div class="list">${late.slice(0,15).map(declItem).join('')||'<div class="empty">Geciken beyanname yok 🎉</div>'}</div></div><div><h2>Yaklaşanlar (7 gün)</h2><div class="list">${soon.slice(0,15).map(declItem).join('')||'<div class="empty">Yaklaşan beyanname yok</div>'}</div></div></div>`}
   else if(view==='decl'){let L=(data.declarations||[]).filter(d=>declFilter==='all'||(declFilter==='late'?declState(d)[0]==='bad':declFilter==='soon'?declState(d)[0]==='warn':true)).filter(d=>match(d,['company','type','period','who']));
-    h=`${old}<div class="seg">${[['late','Geciken'],['soon','7 gün'],['all','Tümü']].map(([k,l])=>`<button data-f="${k}" class="${declFilter===k?'on':''}">${l}</button>`).join('')}</div>${search('Firma, beyanname, sorumlu ara')}<div class="list">${L.slice(0,300).map(declItem).join('')||'<div class="empty">Kayıt yok</div>'}</div>`}
-  else if(view==='tasks'){const L=(data.tasks||[]).filter(x=>match(x,['title','company','who','status']));h=`${old}${search('İş, firma, kişi ara')}<div class="list">${L.slice(0,300).map(taskItem).join('')||'<div class="empty">Açık iş yok</div>'}</div>`}
-  else if(view==='firms'){const L=(data.companies||[]).filter(x=>match(x,['name','tax']));h=`${search('Firma adı ya da VKN ara')}<div class="list">${L.slice(0,400).map(c=>`<div class="item"><div class="r"><b>${esc(c.name)}</b>${c.tax?`<span class="pill" data-copy="${esc(c.tax)}">${esc(c.tax)} ⧉</span>`:''}</div></div>`).join('')||'<div class="empty">Firma yok</div>'}</div>`}
-  else{h=`<h2>Ayarlar</h2><div class="list"><div class="item"><b>Özet</b><small>${esc(trDate(String(data.generated_at).slice(0,10)))} · ${esc(ago(data.generated_at))} · ${esc(data.user||'')}</small></div><button class="btn" id="newf">Yeni özet dosyası aç</button><button class="btn sec" id="lock2">🔒 Kilitle</button><button class="btn sec" id="wipe" style="color:var(--bad)">Bu cihazdan sil</button></div><footer>Veriler bu cihazda PIN ile şifreli saklanır; 5 dk arka planda kalınca otomatik kilitlenir. 8 hatalı PIN denemesinde kayıtlı özet silinir.<br>Cleran Mobile · sürüm 1.0</footer>`}
+    h=`${old}<div class="seg">${[['late','Geciken'],['soon','7 gün'],['all','Tümü']].map(([k,l])=>`<button data-f="${k}" class="${declFilter===k?'on':''}">${l}</button>`).join('')}</div>${search('Firma, beyanname, sorumlu ara')}<div class="list">${L.map(declItem).join('')||'<div class="empty">Kayıt yok</div>'}</div>`}
+  else if(view==='tasks'){const L=(data.tasks||[]).filter(x=>match(x,['title','company','who','status']));h=`${old}${search('İş, firma, kişi ara')}<div class="list">${L.map(taskItem).join('')||'<div class="empty">Açık iş yok</div>'}</div>`}
+  else if(view==='firms'){const L=(data.companies||[]).filter(x=>match(x,['name','tax']));h=`${search('Firma adı ya da VKN ara')}<div class="list">${L.map(c=>`<div class="item"><div class="r"><b>${esc(c.name)}</b>${c.tax?`<span class="pill" data-copy="${esc(c.tax)}">${esc(c.tax)} ⧉</span>`:''}</div></div>`).join('')||'<div class="empty">Firma yok</div>'}</div>`}
+  else{h=`<h2>Ayarlar</h2><div class="list"><div class="item"><b>Özet</b><small>${esc(trDate(String(data.generated_at).slice(0,10)))} · ${esc(ago(data.generated_at))} · ${esc(data.user||'')}</small></div><button class="btn" id="newf">Yeni özet dosyası aç</button><button class="btn sec" id="lock2">🔒 Kilitle</button><button class="btn sec" id="wipe" style="color:var(--bad)">Bu cihazdan sil</button></div><footer>Veriler bu cihazda PIN ile şifreli saklanır; 5 dk arka planda kalınca otomatik kilitlenir. 8 hatalı PIN denemesinde kayıtlı özet silinir.<br>Cleran Mobile · sürüm 1.1</footer>`}
   app.innerHTML=h;window.scrollTo(0,0);
   const qi=$('#q');if(qi){qi.oninput=()=>{q=qi.value;const pos=qi.selectionStart;render();const n=$('#q');n.focus();try{n.setSelectionRange(pos,pos)}catch{}}}
   app.querySelectorAll('[data-f]').forEach(b=>b.onclick=()=>{declFilter=b.dataset.f;render()});
   app.querySelectorAll('[data-copy]').forEach(b=>b.onclick=()=>{navigator.clipboard?.writeText(b.dataset.copy).then(()=>{b.textContent='Kopyalandı ✓'}).catch(()=>{})});
   if($('#newf'))$('#newf').onclick=()=>$('#file').click();if($('#lock2'))$('#lock2').onclick=()=>lockScreen();
-  if($('#wipe'))$('#wipe').onclick=()=>{if(confirm('Kayıtlı özet bu cihazdan silinsin mi?')){LS.del(KEY);LS.del(TRIES);lockScreen()}}}
+  if($('#wipe'))$('#wipe').onclick=()=>{if(confirm('Kayıtlı özet bu cihazdan silinsin mi?')){pending=null;LS.del(KEY);LS.del(TRIES);lockScreen()}}}
 document.querySelectorAll('#nav button').forEach(b=>b.onclick=()=>{view=b.dataset.v;q='';document.querySelectorAll('#nav button').forEach(x=>x.classList.toggle('on',x===b));render()});
 $('#lockBtn').onclick=()=>lockScreen();
-document.addEventListener('visibilitychange',()=>{if(document.hidden)hiddenAt=Date.now();else if(data&&hiddenAt&&Date.now()-hiddenAt>5*60e3)lockScreen()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)hiddenAt=Date.now();else{if(data&&hiddenAt&&Date.now()-hiddenAt>5*60e3)lockScreen();hiddenAt=0}});
 if(!window.crypto||!crypto.subtle)app.innerHTML='<div class="center"><p class="err">Bu tarayıcı güvenli şifre çözmeyi desteklemiyor. Safari ile https adresinden açın.</p></div>';else lockScreen();
 if('serviceWorker' in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register('./sw.js').catch(()=>{}));
 </script>
